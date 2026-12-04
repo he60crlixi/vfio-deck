@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)" stroke="url(#accent)" stroke-width="8"/>
+  <!-- GPU / Chip outline -->
+  <rect x="52" y="68" width="152" height="96" rx="16" fill="#0b1120" stroke="url(#accent)" stroke-width="6"/>
+  <!-- Dual fans -->
+  <circle cx="98" cy="116" r="26" fill="none" stroke="#38bdf8" stroke-width="6"/>
+  <circle cx="98" cy="116" r="7" fill="#38bdf8"/>
+  <circle cx="158" cy="116" r="26" fill="none" stroke="#34d399" stroke-width="6"/>
+  <circle cx="158" cy="116" r="7" fill="#34d399"/>
+  <!-- Hot-swap arrows -->
+  <path d="M76 190 L174 190 M158 176 L176 190 L158 204" fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M98 176 L80 190 L98 204" fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
