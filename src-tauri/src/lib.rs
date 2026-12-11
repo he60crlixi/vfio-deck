@@ -65,6 +65,15 @@ struct ActionResult {
     message: String,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct GpuHolder {
+    pid: u32,
+    comm: String,
+    critical: bool,
+    cmd: String,
+}
+
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -110,7 +119,8 @@ fn is_service_active(name: &str) -> bool {
 }
 
 fn get_share_dir() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/leid".to_string());
+    let home = std::env::var("HOME")
+        .unwrap_or_else(|_| format!("/home/{}", std::env::var("USER").unwrap_or_default()));
     format!("{}/VMShare", home)
 }
 
@@ -152,6 +162,8 @@ fn query_status(busy: bool) -> SystemStatus {
 
     let lg_running = Command::new("pgrep")
         .args(["-f", "/looking-glass-client"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -176,11 +188,12 @@ fn query_status(busy: bool) -> SystemStatus {
     let virbr0_active = Path::new("/sys/class/net/virbr0").exists();
     let dae_active = is_service_active("dae.service");
     let dae_virbr0_attached = if virbr0_active && dae_active {
-        Command::new("tc")
-            .args(["qdisc", "show", "dev", "virbr0"])
+        Command::new("sudo")
+            .args(["-n", VFIO_VM_BIN, "dae-status"])
             .output()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("clsact"))
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "attached")
             .unwrap_or(false)
     } else {
         false
@@ -287,12 +300,67 @@ fn get_system_status(state: State<'_, AppState>) -> SystemStatus {
 }
 
 #[tauri::command]
+async fn check_gpu_holders(app: AppHandle, prepare: bool) -> Result<Vec<GpuHolder>, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["-n", VFIO_VM_BIN, "gpu-holders"];
+        if prepare {
+            args.push("--prepare");
+        }
+        let output = Command::new("sudo")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("无法检测独显占用进程: {}", e))?;
+
+        if prepare {
+            let _ = app.emit("vfio-status-refresh", ());
+        }
+
+        if !output.status.success() {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err_msg.is_empty() {
+                "检测独显占用进程失败".to_string()
+            } else {
+                err_msg
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut holders = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(4, '|');
+            if let (Some(pid_s), Some(comm), Some(crit_s), Some(cmd)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let Ok(pid) = pid_s.parse::<u32>() {
+                    holders.push(GpuHolder {
+                        pid,
+                        comm: comm.to_string(),
+                        critical: crit_s == "1",
+                        cmd: cmd.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(holders)
+    })
+    .await
+    .map_err(|e| format!("后台检测任务异常: {}", e))?;
+
+    res
+}
+
+#[tauri::command]
 async fn run_vfio_action(
     app: AppHandle,
     state: State<'_, AppState>,
     action: String,
 ) -> Result<ActionResult, String> {
-    if action != "lg"
+    let is_non_blocking = matches!(action.as_str(), "lg" | "lg_stop");
+    if !is_non_blocking
         && state
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -302,29 +370,75 @@ async fn run_vfio_action(
     }
 
     let busy_flag = state.busy.clone();
-    let is_lg = action == "lg";
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         let result = match action.as_str() {
             "start" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "start"]),
+            "start_kill" => run_streaming_command(
+                &app,
+                "sudo",
+                &["-n", VFIO_VM_BIN, "start", "--kill-holders"],
+            ),
             "start_no_lg" => {
                 run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "start", "--no-lg"])
             }
+            "start_no_lg_kill" => run_streaming_command(
+                &app,
+                "sudo",
+                &["-n", VFIO_VM_BIN, "start", "--no-lg", "--kill-holders"],
+            ),
             "stop" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "stop"]),
             "stop_force" => {
                 run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "stop", "--force"])
             }
             "lg" => run_streaming_command(&app, VFIO_VM_BIN, &["lg"]),
+            "lg_stop" => run_streaming_command(&app, VFIO_VM_BIN, &["lg-stop"]),
             "linux_gpu_on" => {
                 run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "linux-gpu", "on"])
             }
             "linux_gpu_off" => {
                 run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "linux-gpu", "off"])
             }
+            "bind_vfio" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "bind-vfio"]),
+            "bind_vfio_kill" => run_streaming_command(
+                &app,
+                "sudo",
+                &["-n", VFIO_VM_BIN, "bind-vfio", "--kill-holders"],
+            ),
+            "kill_gpu_holders" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "kill-gpu-holders"])
+            }
+            "bind_nvidia" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "bind-nvidia"])
+            }
+            "ebpf_on" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "ebpf", "on"]),
+            "ebpf_off" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "ebpf", "off"]),
+            "hugepages_on" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "hugepages", "on"])
+            }
+            "hugepages_off" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "hugepages", "off"])
+            }
+            "libvirtd_on" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "libvirtd", "on"])
+            }
+            "libvirtd_off" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "libvirtd", "off"])
+            }
+            "data_mount" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "data", "mount"])
+            }
+            "data_umount" => {
+                run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "data", "umount"])
+            }
+            "net_on" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "net", "on"]),
+            "net_off" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "net", "off"]),
+            "dae_on" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "dae", "on"]),
+            "dae_off" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "dae", "off"]),
             _ => Err(format!("未知操作: {}", action)),
         };
 
-        if !is_lg {
+        if !is_non_blocking {
             busy_flag.store(false, Ordering::SeqCst);
         }
         let _ = app.emit("vfio-status-refresh", ());
@@ -509,6 +623,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_system_status,
+            check_gpu_holders,
             run_vfio_action,
             open_share_folder,
             attach_tools_iso,
