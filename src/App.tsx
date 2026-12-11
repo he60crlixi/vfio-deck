@@ -300,7 +300,7 @@ export default function App() {
           <div>
             <div className="brand-title">
               VFIO Deck
-              <span className="brand-version">v0.1</span>
+              <span className="brand-version">v0.2</span>
             </div>
             <div className="brand-sub">
               无重启显卡热切 &amp; Looking Glass 控制中心 · {status?.vmName ?? "win11-xlite"}

@@ -1,7 +1,7 @@
 {
   "name": "vfio-deck",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Linux VFIO Hot-Swap GPU Passthrough & Looking Glass Control Deck",
   "type": "module",
   "scripts": {
