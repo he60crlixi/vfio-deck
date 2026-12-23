@@ -1,0 +1,64 @@
+# Maintainer: he60crlixi <he60crlixi@users.noreply.github.com>
+pkgname=vfio-deck
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Linux VFIO Hot-Swap GPU Passthrough, Looking Glass & Guided Setup Deck (Tauri v2 + Rust + React)"
+arch=('x86_64')
+url="https://github.com/he60crlixi/vfio-deck"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'libayatana-appindicator'
+  'librsvg'
+  'gtk3'
+  'polkit'
+  'curl'
+  'pciutils'
+  'util-linux'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'nodejs'
+  'npm'
+)
+optdepends=(
+  'qemu-desktop: KVM/QEMU virtualization core (installable via in-app wizard)'
+  'libvirt: VM lifecycle & PCI passthrough daemon'
+  'edk2-ovmf: UEFI firmware for Windows 11 guests'
+  'swtpm: Software TPM 2.0 emulator'
+  'virtiofsd: Native host-guest shared folder backend'
+  'acpica: Decompile & compile ACPI SSDT for laptop NVPCF full-power unlock'
+  'xorriso: Build Windows guest driver/tools ISO for hot-plug'
+  'looking-glass: Low-latency KVMFR display client (AUR)'
+  'looking-glass-module-dkms: KVMFR kernel module (AUR)'
+  'dae: Optional eBPF transparent proxy with dynamic virbr0 routing (AUR)'
+)
+install="${pkgname}.install"
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  npm ci --no-audit --no-fund
+  cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=src-tauri/target
+  npm run build
+  cargo build --release --frozen --manifest-path src-tauri/Cargo.toml
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "src-tauri/target/release/vfio-deck" "${pkgdir}/usr/bin/vfio-deck"
+  install -Dm644 "packaging/vfio-deck.desktop" "${pkgdir}/usr/share/applications/vfio-deck.desktop"
+  install -Dm644 "src-tauri/icons/vfio-deck.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/vfio-deck.svg"
+  install -Dm644 "src-tauri/icons/128x128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/vfio-deck.png"
+  install -Dm644 "src-tauri/icons/32x32.png" "${pkgdir}/usr/share/icons/hicolor/32x32/apps/vfio-deck.png"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

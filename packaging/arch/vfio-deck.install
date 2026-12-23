@@ -1,0 +1,17 @@
+post_install() {
+  cat << 'EOF'
+==> VFIO Deck 已安装完成！
+==> 启动方式：从应用菜单打开「VFIO Deck」或在终端运行 vfio-deck
+==> 首次使用请切换到「一键配置向导」：
+    1. 硬件体检与自动参数推荐（CPU 大小核 / IOMMU / MUX / 缩放比例 / 安全磁盘校验）
+    2. 分步安装宿主机依赖与 KVMFR 配置（修改前预览 Diff 并自动创建回滚快照）
+    3. 部署通用热切主控脚本 vfio-vm 与开机 eBPF 独显防占卡服务
+    4. 提取本机主板 NVDA0820 并编译满血功耗 SSDT1.dat
+    5. 智能构建 Q35 + OVMF + TPM 2.0 Libvirt XML
+    6. 分步下载 Windows 驱动/工具并打包热插虚拟光盘
+EOF
+}
+
+post_upgrade() {
+  post_install
+}

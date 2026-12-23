@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=VFIO Deck
+GenericName=GPU Passthrough Control Center
+GenericName[zh_CN]=显卡直通热切与配置向导
+Comment=Linux VFIO Hot-Swap GPU Passthrough, Looking Glass & Guided Setup Deck
+Comment[zh_CN]=Linux 无重启显卡热切直通、Looking Glass 与全流程一键配置中心
+Exec=/usr/bin/vfio-deck
+Icon=vfio-deck
+Terminal=false
+Categories=System;Utility;
+Keywords=vfio;gpu;passthrough;kvm;qemu;libvirt;looking-glass;
+StartupWMClass=vfio-deck

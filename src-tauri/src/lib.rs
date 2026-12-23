@@ -1,10 +1,32 @@
+mod acpi;
+mod config;
+mod distro;
+mod guest_iso;
+mod probe;
+mod provisioner;
+mod rollback;
+mod vm_builder;
+
+use acpi::NvpcfExtractedData;
+use config::{load_config, save_config, VfioDeckConfig};
+use distro::{build_install_command, detect_distro, DistroInfo};
+use guest_iso::GuestPackageItem;
+use probe::{run_hardware_probe, HardwareProfile};
+use provisioner::{
+    get_iommu_bootloader_guide, prepare_apply_script, preview_ebpf_and_scripts_stage,
+    preview_host_stage, ProvisionPreview,
+};
+use rollback::{
+    build_restore_script, create_snapshot, list_snapshots, render_simple_diff, shell_quote,
+    TransactionSnapshot,
+};
 use serde::Serialize;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -13,14 +35,10 @@ use tauri::{
 };
 
 const VFIO_VM_BIN: &str = "/usr/local/bin/vfio-vm";
-const GPU_HELPER_BIN: &str = "/usr/local/lib/ghelper/gpu-helper";
-const GPU_PCI: &str = "0000:02:00.0";
-const AUD_PCI: &str = "0000:02:00.1";
-const VM_NAME: &str = "win11-xlite";
-const DATA_MNT: &str = "/mnt/data";
 
 struct AppState {
     busy: Arc<AtomicBool>,
+    config: Arc<Mutex<VfioDeckConfig>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -42,11 +60,15 @@ struct SystemStatus {
     kvmfr_ready: bool,
     data_mounted: bool,
     data_source: String,
+    data_mount_point: String,
+    enable_game_disk: bool,
     virbr0_active: bool,
     dae_active: bool,
     dae_virbr0_attached: bool,
     share_dir: String,
     share_dir_exists: bool,
+    vfio_vm_installed: bool,
+    ssdt_installed: bool,
     busy: bool,
 }
 
@@ -74,6 +96,16 @@ struct GpuHolder {
     cmd: String,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct VmXmlPreview {
+    xml: String,
+    diff: String,
+    vm_defined: bool,
+    disk_exists: bool,
+    ssdt_exists: bool,
+}
+
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -96,6 +128,9 @@ fn strip_ansi(input: &str) -> String {
 }
 
 fn read_pci_driver(pci: &str) -> String {
+    if pci.trim().is_empty() {
+        return "none".to_string();
+    }
     let path = format!("/sys/bus/pci/devices/{}/driver", pci);
     fs::read_link(path)
         .ok()
@@ -104,6 +139,9 @@ fn read_pci_driver(pci: &str) -> String {
 }
 
 fn read_pci_power(pci: &str) -> String {
+    if pci.trim().is_empty() {
+        return "unknown".to_string();
+    }
     let path = format!("/sys/bus/pci/devices/{}/power_state", pci);
     fs::read_to_string(path)
         .map(|s| s.trim().to_string())
@@ -118,30 +156,28 @@ fn is_service_active(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn get_share_dir() -> String {
-    let home = std::env::var("HOME")
-        .unwrap_or_else(|_| format!("/home/{}", std::env::var("USER").unwrap_or_default()));
-    format!("{}/VMShare", home)
-}
+fn query_status(cfg: &VfioDeckConfig, busy: bool) -> SystemStatus {
+    let gpu_driver = read_pci_driver(&cfg.gpu_pci);
+    let gpu_power = read_pci_power(&cfg.gpu_pci);
+    let aud_driver = read_pci_driver(&cfg.aud_pci);
 
-fn query_status(busy: bool) -> SystemStatus {
-    let gpu_driver = read_pci_driver(GPU_PCI);
-    let gpu_power = read_pci_power(GPU_PCI);
-    let aud_driver = read_pci_driver(AUD_PCI);
-
-    let ebpf_status = Command::new("sudo")
-        .args(["-n", GPU_HELPER_BIN, "bpf-block", "status"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unavailable".to_string());
+    let ebpf_status = if Path::new(&cfg.gpu_helper_bin).exists() {
+        Command::new("sudo")
+            .args(["-n", &cfg.gpu_helper_bin, "bpf-block", "status"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "unavailable".to_string())
+    } else {
+        "not installed".to_string()
+    };
     let ebpf_active = ebpf_status.contains("attached=1");
 
     let libvirtd_active = is_service_active("libvirtd.service");
     let vm_state = if libvirtd_active {
         Command::new("virsh")
-            .args(["-c", "qemu:///system", "domstate", VM_NAME])
+            .args(["-c", "qemu:///system", "domstate", &cfg.vm_name])
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -161,7 +197,7 @@ fn query_status(busy: bool) -> SystemStatus {
     let vm_running = matches!(vm_state.as_str(), "running" | "运行" | "运行中");
 
     let lg_running = Command::new("pgrep")
-        .args(["-f", "/looking-glass-client"])
+        .args(["-f", "looking-glass-client"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -176,18 +212,22 @@ fn query_status(busy: bool) -> SystemStatus {
 
     let kvmfr_ready = Path::new("/dev/kvmfr0").exists();
 
-    let data_source = Command::new("findmnt")
-        .args(["-rn", "-o", "SOURCE,FSTYPE", DATA_MNT])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let data_source = if cfg.enable_game_disk && !cfg.data_mount_point.is_empty() {
+        Command::new("findmnt")
+            .args(["-rn", "-o", "SOURCE,FSTYPE", &cfg.data_mount_point])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let data_mounted = !data_source.is_empty();
 
     let virbr0_active = Path::new("/sys/class/net/virbr0").exists();
     let dae_active = is_service_active("dae.service");
-    let dae_virbr0_attached = if virbr0_active && dae_active {
+    let dae_virbr0_attached = if virbr0_active && dae_active && Path::new(VFIO_VM_BIN).exists() {
         Command::new("sudo")
             .args(["-n", VFIO_VM_BIN, "dae-status"])
             .output()
@@ -199,18 +239,18 @@ fn query_status(busy: bool) -> SystemStatus {
         false
     };
 
-    let share_dir = get_share_dir();
+    let share_dir = cfg.share_dir.clone();
     let share_dir_exists = Path::new(&share_dir).is_dir();
 
     SystemStatus {
-        gpu_pci: GPU_PCI.to_string(),
+        gpu_pci: cfg.gpu_pci.clone(),
         gpu_driver,
         gpu_power,
         aud_driver,
         ebpf_status,
         ebpf_active,
         libvirtd_active,
-        vm_name: VM_NAME.to_string(),
+        vm_name: cfg.vm_name.clone(),
         vm_state,
         vm_running,
         lg_running,
@@ -219,11 +259,15 @@ fn query_status(busy: bool) -> SystemStatus {
         kvmfr_ready,
         data_mounted,
         data_source,
+        data_mount_point: cfg.data_mount_point.clone(),
+        enable_game_disk: cfg.enable_game_disk,
         virbr0_active,
         dae_active,
         dae_virbr0_attached,
         share_dir,
         share_dir_exists,
+        vfio_vm_installed: Path::new(VFIO_VM_BIN).exists(),
+        ssdt_installed: acpi::ssdt_exists(&cfg.acpi_ssdt_path),
         busy,
     }
 }
@@ -294,14 +338,40 @@ fn run_streaming_command(
     Ok(ActionResult { ok, code, message })
 }
 
+fn run_privileged_script(app: &AppHandle, script: &str) -> Result<ActionResult, String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "vfio-deck-exec-{}-{}.sh",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(&tmp, script).map_err(|e| format!("写入临时执行脚本失败: {}", e))?;
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let res = run_streaming_command(app, "pkexec", &["bash", &tmp_str]);
+    let _ = fs::remove_file(&tmp);
+    res
+}
+
+fn current_cfg(state: &State<'_, AppState>) -> VfioDeckConfig {
+    state
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| load_config())
+}
+
+// =========================================================================
+// Phase 1: Dashboard & Daily Operations Commands
+// =========================================================================
+
 #[tauri::command]
 fn get_system_status(state: State<'_, AppState>) -> SystemStatus {
-    query_status(state.busy.load(Ordering::SeqCst))
+    let cfg = current_cfg(&state);
+    query_status(&cfg, state.busy.load(Ordering::SeqCst))
 }
 
 #[tauri::command]
 async fn check_gpu_holders(app: AppHandle, prepare: bool) -> Result<Vec<GpuHolder>, String> {
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut args = vec!["-n", VFIO_VM_BIN, "gpu-holders"];
         if prepare {
             args.push("--prepare");
@@ -318,7 +388,8 @@ async fn check_gpu_holders(app: AppHandle, prepare: bool) -> Result<Vec<GpuHolde
         if !output.status.success() {
             let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if err_msg.is_empty() {
-                "检测独显占用进程失败".to_string()
+                "检测独显占用进程失败（请确认已完成第 3 步部署 vfio-vm 与免密 sudoers）"
+                    .to_string()
             } else {
                 err_msg
             });
@@ -348,9 +419,7 @@ async fn check_gpu_holders(app: AppHandle, prepare: bool) -> Result<Vec<GpuHolde
         Ok(holders)
     })
     .await
-    .map_err(|e| format!("后台检测任务异常: {}", e))?;
-
-    res
+    .map_err(|e| format!("后台检测任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -371,7 +440,7 @@ async fn run_vfio_action(
 
     let busy_flag = state.busy.clone();
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let result = match action.as_str() {
             "start" => run_streaming_command(&app, "sudo", &["-n", VFIO_VM_BIN, "start"]),
             "start_kill" => run_streaming_command(
@@ -445,20 +514,73 @@ async fn run_vfio_action(
         result
     })
     .await
-    .map_err(|e| format!("后台任务异常: {}", e))?;
-
-    res
+    .map_err(|e| format!("后台任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn open_share_folder() -> Result<(), String> {
-    let dir = get_share_dir();
+fn open_share_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = current_cfg(&state).share_dir;
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建共享目录: {}", e))?;
     Command::new("xdg-open")
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("无法打开文件夹: {}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("仅允许打开 HTTP/HTTPS 链接".to_string());
+    }
+    Command::new("xdg-open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("无法打开链接: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_local_file(title: String, filter: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Prefer kdialog on KDE, fallback to zenity
+        if Command::new("which")
+            .arg("kdialog")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+            let out = Command::new("kdialog")
+                .args(["--title", &title, "--getopenfilename", &home, &filter])
+                .output()
+                .map_err(|e| format!("调用 kdialog 失败: {}", e))?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if p.is_empty() { None } else { Some(p) });
+            }
+            return Ok(None);
+        }
+        if Command::new("which")
+            .arg("zenity")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let out = Command::new("zenity")
+                .args(["--file-selection", "--title", &title])
+                .output()
+                .map_err(|e| format!("调用 zenity 失败: {}", e))?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if p.is_empty() { None } else { Some(p) });
+            }
+            return Ok(None);
+        }
+        Err("未检测到 kdialog 或 zenity，请直接手动输入文件绝对路径".to_string())
+    })
+    .await
+    .map_err(|e| format!("文件选择异常: {}", e))?
 }
 
 #[tauri::command]
@@ -474,50 +596,582 @@ async fn attach_tools_iso(
         return Err("当前已有任务正在执行，请稍候".to_string());
     }
     let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
 
-    let script = r#"
-set -e
-CACHE_DIR="${HOME}/.cache/vfio-deck/tools"
-ISO_OUT="/tmp/vfio-deck-tools.iso"
-mkdir -p "$CACHE_DIR"
-
-if [[ ! -f "$CACHE_DIR/virtio-win-guest-tools.exe" ]]; then
-  if [[ -f /var/lib/libvirt/images/virtio-win.iso ]]; then
-    echo "从 /var/lib/libvirt/images/virtio-win.iso 提取 virtio-win-guest-tools.exe..."
-    xorriso -osirrox on -indev /var/lib/libvirt/images/virtio-win.iso -extract /virtio-win-guest-tools.exe "$CACHE_DIR/virtio-win-guest-tools.exe" 2>/dev/null
-  else
-    echo "下载 virtio-win-guest-tools.exe..."
-    curl -fL -o "$CACHE_DIR/virtio-win-guest-tools.exe" "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe"
-  fi
-fi
-
-if ! ls "$CACHE_DIR"/winfsp-*.msi >/dev/null 2>&1; then
-  echo "获取最新版 WinFsp 安装包..."
-  URL=$(curl -sL https://api.github.com/repos/winfsp/winfsp/releases/latest | grep -oE 'https://[^"]+\.msi' | head -n 1)
-  FILE=$(basename "$URL")
-  curl -fL -o "$CACHE_DIR/$FILE" "$URL"
-fi
-
-echo "打包工具光盘 $ISO_OUT..."
-xorriso -as mkisofs -J -R -V "VFIO_DECK_TOOLS" -o "$ISO_OUT" "$CACHE_DIR" 2>/dev/null
-chmod 644 "$ISO_OUT"
-
-echo "热插光盘到 win11-xlite (sdb)..."
-virsh -c qemu:///system change-media win11-xlite sdb "$ISO_OUT" --live
-echo "已热插成功！请在 Windows 此电脑中打开 VFIO_DECK_TOOLS 光驱。"
-"#;
-
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        let result = run_streaming_command(&app, "bash", &["-c", script]);
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_log(&app, "info", "正在打包已下载的 Windows 工具光盘并热插到虚拟机...");
+        let res = match guest_iso::build_and_optionally_attach_iso(&cfg, true) {
+            Ok((_iso, msg)) => {
+                emit_log(&app, "ok", &msg);
+                Ok(ActionResult {
+                    ok: true,
+                    code: 0,
+                    message: msg,
+                })
+            }
+            Err(e) => {
+                emit_log(&app, "err", &e);
+                Err(e)
+            }
+        };
         busy_flag.store(false, Ordering::SeqCst);
         let _ = app.emit("vfio-status-refresh", ());
-        result
+        res
     })
     .await
-    .map_err(|e| format!("后台任务异常: {}", e))?;
-
-    res
+    .map_err(|e| format!("后台任务异常: {}", e))?
 }
+
+// =========================================================================
+// Phase 2: Config, Distro & Hardware Probe (Module 1)
+// =========================================================================
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> VfioDeckConfig {
+    current_cfg(&state)
+}
+
+#[tauri::command]
+fn save_config_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: VfioDeckConfig,
+) -> Result<VfioDeckConfig, String> {
+    save_config(&cfg)?;
+    if let Ok(mut guard) = state.config.lock() {
+        *guard = cfg.clone();
+    }
+    emit_log(&app, "ok", "已保存 VFIO Deck 参数配置 (~/.config/vfio-deck/config.json)");
+    let _ = app.emit("vfio-status-refresh", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn get_distro_info(override_family: Option<String>) -> DistroInfo {
+    detect_distro(override_family.as_deref())
+}
+
+#[tauri::command]
+async fn scan_hardware(
+    app: AppHandle,
+    distro_override: Option<String>,
+) -> Result<HardwareProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_log(&app, "info", "正在全面扫描宿主机硬件拓扑（CPU / GPU / IOMMU / MUX / 显示器 / 磁盘 / 发行版）...");
+        let profile = run_hardware_probe(distro_override.as_deref());
+        emit_log(
+            &app,
+            "ok",
+            &format!(
+                "硬件体检完成：{} · {} ({}核) · {} 个 IOMMU 分组 · 检测到 {} 块显卡",
+                profile.distro.pretty_name,
+                profile.cpu.model_name,
+                profile.cpu.total_logical,
+                profile.iommu_groups_count,
+                profile.gpus.len()
+            ),
+        );
+        Ok(profile)
+    })
+    .await
+    .map_err(|e| format!("硬件扫描任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn get_iommu_guide(state: State<'_, AppState>, cpu_vendor: String) -> String {
+    let cfg = current_cfg(&state);
+    get_iommu_bootloader_guide(Some(&cfg.distro_override), &cpu_vendor)
+}
+
+#[tauri::command]
+async fn rescan_pci_dgpu(app: AppHandle, state: State<'_, AppState>) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ -w /sys/devices/platform/asus-nb-wmi/dgpu_disable ]]; then
+  echo '[vfio-deck] 解除 ASUS Eco dgpu_disable=0...'
+  echo 0 > /sys/devices/platform/asus-nb-wmi/dgpu_disable
+  sleep 1
+fi
+echo '[vfio-deck] 触发 PCI 总线重新扫描...'
+echo 1 > /sys/bus/pci/rescan
+sleep 1.5
+echo '[OK] PCI 总线扫描完成，请点击「重新扫描硬件」查看独显状态。'
+"#;
+        let res = run_privileged_script(&app, script);
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("唤醒独显任务异常: {}", e))?
+}
+
+// =========================================================================
+// Phase 2: Host Provisioner (Module 2)
+// =========================================================================
+
+#[tauri::command]
+async fn install_host_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    packages: Vec<String>,
+    use_aur: bool,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let distro = detect_distro(Some(&cfg.distro_override));
+        let res = if use_aur {
+            if let Some(helper) = distro.aur_helper {
+                for p in &packages {
+                    if !p
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+                    {
+                        busy_flag.store(false, Ordering::SeqCst);
+                        return Err(format!("非法包名: {}", p));
+                    }
+                }
+                let mut args: Vec<&str> = vec!["-S", "--needed", "--noconfirm"];
+                let pkg_refs: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
+                args.extend(pkg_refs);
+                run_streaming_command(&app, &helper, &args)
+            } else {
+                Err("未检测到 AUR 助手 (paru / yay)，请在终端手动安装 AUR 软件包".to_string())
+            }
+        } else {
+            match build_install_command(&distro.family, &packages) {
+                Ok(cmd) => {
+                    let script = format!("#!/usr/bin/env bash\nset -euo pipefail\n{}\n", cmd);
+                    run_privileged_script(&app, &script)
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("依赖安装任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn preview_provision_stage(
+    state: State<'_, AppState>,
+    stage: String,
+) -> Result<ProvisionPreview, String> {
+    let cfg = current_cfg(&state);
+    match stage.as_str() {
+        "host_env" => Ok(preview_host_stage(&cfg)),
+        "scripts_ebpf" => Ok(preview_ebpf_and_scripts_stage(&cfg)),
+        _ => Err(format!("未知部署阶段: {}", stage)),
+    }
+}
+
+#[tauri::command]
+async fn apply_provision_stage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    stage: String,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview = match stage.as_str() {
+            "host_env" => preview_host_stage(&cfg),
+            "scripts_ebpf" => preview_ebpf_and_scripts_stage(&cfg),
+            _ => {
+                busy_flag.store(false, Ordering::SeqCst);
+                return Err(format!("未知部署阶段: {}", stage));
+            }
+        };
+        let res = match prepare_apply_script(&preview, &cfg) {
+            Ok((snap_id, script)) => {
+                emit_log(
+                    &app,
+                    "info",
+                    &format!("已自动创建回滚快照 {}，开始执行特权部署...", snap_id),
+                );
+                run_privileged_script(&app, &script)
+            }
+            Err(e) => Err(e),
+        };
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("部署任务异常: {}", e))?
+}
+
+// =========================================================================
+// Phase 2: ACPI SSDT Builder (Module 3)
+// =========================================================================
+
+#[tauri::command]
+async fn extract_host_nvpcf_cmd(app: AppHandle) -> Result<NvpcfExtractedData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_log(&app, "info", "正在请求特权读取本机 /sys/firmware/acpi/tables/SSDT* 并反编译 NVDA0820...");
+        let data = acpi::extract_host_nvpcf()?;
+        emit_log(&app, if data.found_nvda0820 { "ok" } else { "warn" }, &data.notes);
+        Ok(data)
+    })
+    .await
+    .map_err(|e| format!("ACPI 提取任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn preview_acpi_asl(
+    state: State<'_, AppState>,
+    extracted: Option<NvpcfExtractedData>,
+) -> String {
+    let cfg = current_cfg(&state);
+    acpi::generate_asl_source(&cfg, extracted.as_ref())
+}
+
+#[tauri::command]
+async fn compile_and_install_ssdt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asl_source: String,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_log(&app, "info", "正在调用 iasl 编译 ACPI SSDT 源码...");
+        let res = match acpi::compile_asl_to_temp(&asl_source) {
+            Ok(aml_path) => {
+                let target = cfg.acpi_ssdt_path.trim().to_string();
+                let _ = create_snapshot("acpi_ssdt", &format!("编译并安装 {}", target), &[&target]);
+                let script = format!(
+                    "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p \"$(dirname {dst})\"\ninstall -m 0644 {src} {dst}\necho '[OK] 已安装编译后的 ACPI 功耗/电池表至 {dst}'\n",
+                    src = shell_quote(&aml_path.to_string_lossy()),
+                    dst = shell_quote(&target)
+                );
+                let r = run_privileged_script(&app, &script);
+                if let Some(parent) = aml_path.parent() {
+                    let _ = fs::remove_dir_all(parent);
+                }
+                r
+            }
+            Err(e) => {
+                emit_log(&app, "err", &e);
+                Err(e)
+            }
+        };
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("SSDT 编译安装异常: {}", e))?
+}
+
+// =========================================================================
+// Phase 2: Libvirt XML & Disk Builder (Module 4)
+// =========================================================================
+
+#[tauri::command]
+fn preview_vm_xml(state: State<'_, AppState>) -> Result<VmXmlPreview, String> {
+    let cfg = current_cfg(&state);
+    let xml = vm_builder::generate_vm_xml(&cfg)?;
+
+    let existing_xml = Command::new("virsh")
+        .args(["-c", "qemu:///system", "dumpxml", &cfg.vm_name])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+    let vm_defined = existing_xml.is_some();
+    let diff = render_simple_diff(
+        &format!("/etc/libvirt/qemu/{}.xml", cfg.vm_name),
+        existing_xml.as_deref(),
+        &xml,
+    );
+
+    Ok(VmXmlPreview {
+        xml,
+        diff,
+        vm_defined,
+        disk_exists: Path::new(&cfg.vm_disk_path).exists(),
+        ssdt_exists: acpi::ssdt_exists(&cfg.acpi_ssdt_path),
+    })
+}
+
+#[tauri::command]
+async fn create_vm_disk_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let disk = cfg.vm_disk_path.trim().to_string();
+        if Path::new(&disk).exists() {
+            busy_flag.store(false, Ordering::SeqCst);
+            return Err(format!("镜像文件 {} 已存在，为防误覆盖已拒绝创建", disk));
+        }
+        let script = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p \"$(dirname {d})\"\nqemu-img create -f qcow2 -o preallocation=metadata {d} {sz}G\nchown {u}:kvm {d} 2>/dev/null || true\nchmod 660 {d}\necho '[OK] 已创建 {sz}G qcow2 镜像: {d}'\n",
+            d = shell_quote(&disk),
+            sz = cfg.vm_disk_size_gib,
+            u = shell_quote(&cfg.host_user)
+        );
+        let res = run_privileged_script(&app, &script);
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("创建虚拟磁盘异常: {}", e))?
+}
+
+#[tauri::command]
+async fn define_vm_xml_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    xml: String,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    let cfg = current_cfg(&state);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let xml_path_etc = format!("/etc/libvirt/qemu/{}.xml", cfg.vm_name);
+        let _ = create_snapshot(
+            "libvirt_xml",
+            &format!("定义/更新虚拟机 {} XML ({})", cfg.vm_name, cfg.vm_xml_mode),
+            &[&xml_path_etc],
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vfio-deck-vm-{}.xml",
+            std::process::id()
+        ));
+        if let Err(e) = fs::write(&tmp, &xml) {
+            busy_flag.store(false, Ordering::SeqCst);
+            return Err(format!("写入临时 XML 失败: {}", e));
+        }
+
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+systemctl start libvirtd.service
+mkdir -p {share}
+chown {user}:{user} {share} 2>/dev/null || true
+virsh -c qemu:///system define {xml}
+echo '[OK] 虚拟机 {vm} 已成功定义并写入 Libvirt！'
+"#,
+            share = shell_quote(&cfg.share_dir),
+            user = shell_quote(&cfg.host_user),
+            xml = shell_quote(&tmp.to_string_lossy()),
+            vm = shell_quote(&cfg.vm_name)
+        );
+
+        let res = run_privileged_script(&app, &script);
+        let _ = fs::remove_file(&tmp);
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("定义虚拟机异常: {}", e))?
+}
+
+// =========================================================================
+// Phase 2: Guest Tools Step-by-Step Downloader & ISO Packager (Module 5)
+// =========================================================================
+
+#[tauri::command]
+fn list_guest_packages_cmd(state: State<'_, AppState>) -> Vec<GuestPackageItem> {
+    let cfg = current_cfg(&state);
+    guest_iso::list_guest_packages(&cfg)
+}
+
+#[tauri::command]
+async fn download_guest_package_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<ActionResult, String> {
+    let cfg = current_cfg(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_log(&app, "info", &format!("开始下载 Windows 组件: {}...", item_id));
+        match guest_iso::download_guest_package(&app, &cfg, &item_id) {
+            Ok(path) => {
+                let msg = format!("组件 {} 已下载并缓存至 {}", item_id, path);
+                emit_log(&app, "ok", &msg);
+                Ok(ActionResult {
+                    ok: true,
+                    code: 0,
+                    message: msg,
+                })
+            }
+            Err(e) => {
+                emit_log(&app, "err", &e);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("下载任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn import_guest_file_cmd(
+    app: AppHandle,
+    item_id: String,
+    src_path: String,
+) -> Result<ActionResult, String> {
+    let dest = guest_iso::import_local_guest_file(&item_id, &src_path)?;
+    let msg = format!("已将本地文件导入光盘缓存: {}", dest);
+    emit_log(&app, "ok", &msg);
+    Ok(ActionResult {
+        ok: true,
+        code: 0,
+        message: msg,
+    })
+}
+
+#[tauri::command]
+fn delete_guest_cache_file(app: AppHandle, path: String) -> Result<ActionResult, String> {
+    let cache = guest_iso::guest_cache_dir();
+    let target = Path::new(&path);
+    if !target.starts_with(&cache) {
+        return Err("安全拦截：仅允许删除 VFIO Deck 缓存目录内的文件".to_string());
+    }
+    fs::remove_file(target).map_err(|e| format!("删除缓存文件失败: {}", e))?;
+    let msg = format!("已删除缓存文件: {}", path);
+    emit_log(&app, "info", &msg);
+    Ok(ActionResult {
+        ok: true,
+        code: 0,
+        message: msg,
+    })
+}
+
+#[tauri::command]
+async fn build_guest_iso_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hotplug: bool,
+) -> Result<ActionResult, String> {
+    let cfg = current_cfg(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        match guest_iso::build_and_optionally_attach_iso(&cfg, hotplug) {
+            Ok((_iso, msg)) => {
+                emit_log(&app, "ok", &msg);
+                Ok(ActionResult {
+                    ok: true,
+                    code: 0,
+                    message: msg,
+                })
+            }
+            Err(e) => {
+                emit_log(&app, "err", &e);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("打包 ISO 任务异常: {}", e))?
+}
+
+// =========================================================================
+// Phase 2: Transaction Snapshots & Rollback (Module 6)
+// =========================================================================
+
+#[tauri::command]
+fn list_snapshots_cmd() -> Vec<TransactionSnapshot> {
+    list_snapshots()
+}
+
+#[tauri::command]
+async fn restore_snapshot_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot_id: String,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = match build_restore_script(&snapshot_id) {
+            Ok((needs_root, script)) => {
+                if needs_root {
+                    run_privileged_script(&app, &script)
+                } else {
+                    run_streaming_command(&app, "bash", &["-c", &script])
+                }
+            }
+            Err(e) => Err(e),
+        };
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("快照回滚任务异常: {}", e))?
+}
+
+// =========================================================================
+// Tray & App Entrypoint
+// =========================================================================
 
 fn trigger_tray_action(app: &AppHandle, action: &'static str) {
     let app_clone = app.clone();
@@ -550,9 +1204,11 @@ fn trigger_tray_action(app: &AppHandle, action: &'static str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_cfg = load_config();
     tauri::Builder::default()
         .manage(AppState {
             busy: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(Mutex::new(initial_cfg)),
         })
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "显示 VFIO Deck", true, None::<&str>)?;
@@ -573,7 +1229,7 @@ pub fn run() {
 
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
-                .tooltip("VFIO Deck — GPU 热切控制中心")
+                .tooltip("VFIO Deck — Linux GPU 热切直通与配置中心")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -622,11 +1278,42 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            // Phase 1
             get_system_status,
             check_gpu_holders,
             run_vfio_action,
             open_share_folder,
+            open_external_url,
+            pick_local_file,
             attach_tools_iso,
+            // Config & Probe
+            get_config,
+            save_config_cmd,
+            get_distro_info,
+            scan_hardware,
+            get_iommu_guide,
+            rescan_pci_dgpu,
+            // Provisioner
+            install_host_packages,
+            preview_provision_stage,
+            apply_provision_stage,
+            // ACPI
+            extract_host_nvpcf_cmd,
+            preview_acpi_asl,
+            compile_and_install_ssdt,
+            // VM Builder
+            preview_vm_xml,
+            create_vm_disk_cmd,
+            define_vm_xml_cmd,
+            // Guest ISO
+            list_guest_packages_cmd,
+            download_guest_package_cmd,
+            import_guest_file_cmd,
+            delete_guest_cache_file,
+            build_guest_iso_cmd,
+            // Rollback
+            list_snapshots_cmd,
+            restore_snapshot_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VFIO Deck");
