@@ -36,10 +36,16 @@ export default function Settings({
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
 
-  const refreshLiveVm = useCallback(async () => {
+  useEffect(() => {
+    setDraft(config);
+  }, [config]);
+
+  const refreshLiveVm = useCallback(async (targetName?: string) => {
     try {
       const [info, vms] = await Promise.all([
-        invoke<VmLiveSummary>("inspect_live_vm_cmd"),
+        invoke<VmLiveSummary>("inspect_live_vm_cmd", {
+          vmName: targetName ?? draft.vmName,
+        }),
         invoke<string[]>("list_libvirt_vms_cmd").catch(() => [] as string[]),
       ]);
       setLiveVm(info);
@@ -47,11 +53,11 @@ export default function Settings({
     } catch {
       setLiveVm(null);
     }
-  }, []);
+  }, [draft.vmName]);
 
   useEffect(() => {
-    refreshLiveVm();
-  }, [refreshLiveVm, config.vmName]);
+    refreshLiveVm(draft.vmName);
+  }, [refreshLiveVm, draft.vmName]);
 
   const update = <K extends keyof VfioDeckConfig>(key: K, val: VfioDeckConfig[K]) => {
     setDraft((prev) => ({ ...prev, [key]: val }));

@@ -323,7 +323,7 @@ get_gpu_holder_pids() {
 
 is_critical_gpu_holder() {
     case "$1" in
-        kwin_wayland|kwin_x11|plasmashell|Xorg|Xwayland|sddm|sddm-helper|gnome-shell|mutter|hyprland|Hyprland|sway|wayfire|weston|systemd|init|dbus-daemon|dbus-broker|pipewire|wireplumber|polkitd|vfio-deck)
+        kwin_wayland|kwin_x11|plasmashell|Xorg|Xwayland|sddm|sddm-helper|gnome-shell|mutter|hyprland|Hyprland|sway|wayfire|weston|systemd|init|dbus-daemon|dbus-broker|pipewire|wireplumber|polkitd|vfio-deck|vfio-deck-*)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -594,11 +594,18 @@ dae_unbind_virbr0() {
 }
 
 start_vm_network_and_dae() {
-    systemctl is-active --quiet libvirtd.service || { log "按需启动 libvirtd..."; systemctl start libvirtd.service; }
-    ip link show virbr0 >/dev/null 2>&1 || { log "启动虚拟网络 default (virbr0)..."; virsh -c qemu:///system net-start default >/dev/null 2>&1 || true; }
+    if ! systemctl is-active --quiet libvirtd.service; then
+        log "按需启动 libvirtd..."
+        systemctl start libvirtd.service
+    fi
+    if ! ip link show virbr0 >/dev/null 2>&1; then
+        log "启动虚拟网络 default (virbr0)..."
+        virsh -c qemu:///system net-start default >/dev/null 2>&1 || true
+    fi
     if [[ "$ENABLE_DAE" == "1" && -f /etc/dae/config.dae ]] && systemctl is-active --quiet dae.service; then
         dae_bind_virbr0 || true
     fi
+    return 0
 }
 
 stop_vm_network_and_dae() {
@@ -609,8 +616,14 @@ stop_vm_network_and_dae() {
         fi
     fi
     dae_unbind_virbr0 || true
-    ip link show virbr0 >/dev/null 2>&1 && { virsh -c qemu:///system net-destroy default >/dev/null 2>&1 || true; }
-    systemctl is-active --quiet libvirtd.service && { systemctl stop libvirtd.service 2>/dev/null || true; ok "已停止 libvirtd"; }
+    if ip link show virbr0 >/dev/null 2>&1; then
+        virsh -c qemu:///system net-destroy default >/dev/null 2>&1 || true
+    fi
+    if systemctl is-active --quiet libvirtd.service; then
+        systemctl stop libvirtd.service 2>/dev/null || true
+        ok "已停止 libvirtd"
+    fi
+    return 0
 }
 
 detect_user_gui_env() {
@@ -678,8 +691,8 @@ cmd_start() {
         umount "$DATA_MNT" || { err "无法卸载 $DATA_MNT（存在占用进程）"; fuser -vm "$DATA_MNT" 2>&1 || true; return 1; }
         ok "$DATA_MNT 已卸载"
     fi
-    if [[ "$ENABLE_HUGEPAGES" == "1" ]] && virsh -c qemu:///system dumpxml "$VM_NAME" 2>/dev/null | grep -q '<hugepages'; then
-        alloc_hugepages || { err "连续内存不足，大页分配失败"; return 1; }
+    if virsh -c qemu:///system dumpxml "$VM_NAME" 2>/dev/null | grep -q '<hugepages'; then
+        alloc_hugepages || { err "连续内存不足，大页分配失败"; stop_vm_network_and_dae || true; return 1; }
     fi
     isolate_host_cpus
     if ! is_vm_running; then
@@ -688,14 +701,16 @@ cmd_start() {
             err "启动虚拟机 $VM_NAME 失败，正在自动回滚宿主机 CPU 与大页..."
             free_hugepages || true
             restore_host_cpus || true
+            stop_vm_network_and_dae || true
             return 1
         fi
         ok "虚拟机 $VM_NAME 已启动"
     fi
-    if [[ "$no_lg" -eq 0 ]] && [[ -e /dev/kvmfr0 ]]; then
+    if [[ "$no_lg" -eq 0 && -e /dev/kvmfr0 ]]; then
         sleep 2
         cmd_launch_lg || true
     fi
+    return 0
 }
 
 cmd_stop() {
@@ -717,11 +732,14 @@ cmd_stop() {
     fi
     free_hugepages
     restore_host_cpus
-    [[ "$(pci_driver "$GPU_PCI")" == "vfio-pci" ]] && cmd_bind_nvidia
+    if [[ "$(pci_driver "$GPU_PCI")" == "vfio-pci" ]]; then
+        cmd_bind_nvidia
+    fi
     if [[ "$ENABLE_GAME_DISK" == "1" && -n "$DATA_MNT" ]] && ! findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
         mount "$DATA_MNT" 2>/dev/null && ok "$DATA_MNT 已挂回 Linux" || warn "$DATA_MNT 未自动挂载（若未写入 fstab 可忽略）"
     fi
     stop_vm_network_and_dae
+    return 0
 }
 
 cmd_dae_status() {
@@ -1005,5 +1023,31 @@ pub fn get_iommu_bootloader_guide(distro_override: Option<&str>, cpu_vendor: &st
             "检测到引导器 ({})：请在内核启动参数中追加 `{}` 并重启。",
             distro.bootloader, iommu_param
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn test_generated_scripts_pass_bash_syntax_check() {
+        let cfg = VfioDeckConfig::default();
+        for (name, content) in [
+            ("vfio-vm", render_vfio_vm_script()),
+            ("vfio-ebpf-shield.sh", render_ebpf_shield_script(&cfg)),
+        ] {
+            let tmp = std::env::temp_dir().join(format!("vfio-deck-syntax-{}-{}", std::process::id(), name));
+            fs::write(&tmp, &content).unwrap();
+            let out = Command::new("bash").args(["-n", &tmp.to_string_lossy()]).output().unwrap();
+            let _ = fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "bash -n failed for {}: {}",
+                name,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

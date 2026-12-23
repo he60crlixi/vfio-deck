@@ -912,9 +912,15 @@ fn list_libvirt_vms_cmd() -> Vec<String> {
 }
 
 #[tauri::command]
-fn inspect_live_vm_cmd(state: State<'_, AppState>) -> vm_builder::VmLiveSummary {
-    let cfg = current_cfg(&state);
-    let (summary, _) = vm_builder::inspect_existing_vm(&cfg.vm_name);
+fn inspect_live_vm_cmd(
+    state: State<'_, AppState>,
+    vm_name: Option<String>,
+) -> vm_builder::VmLiveSummary {
+    let target = vm_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| current_cfg(&state).vm_name);
+    let (summary, _) = vm_builder::inspect_existing_vm(&target);
     summary
 }
 
