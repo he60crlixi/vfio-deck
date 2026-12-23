@@ -1,7 +1,7 @@
 # Maintainer: he60crlixi <he60crlixi@users.noreply.github.com>
 pkgname=vfio-deck
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Linux VFIO Hot-Swap GPU Passthrough, Looking Glass & Guided Setup Deck (Tauri v2 + Rust + React)"
 arch=('x86_64')
 url="https://github.com/he60crlixi/vfio-deck"
@@ -49,9 +49,7 @@ prepare() {
 build() {
   cd "${srcdir}/${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=src-tauri/target
-  npm run build
-  cargo build --release --frozen --manifest-path src-tauri/Cargo.toml
+  npx tauri build --no-bundle -- --frozen
 }
 
 package() {

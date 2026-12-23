@@ -1,7 +1,7 @@
 pkgbase = vfio-deck
 	pkgdesc = Linux VFIO Hot-Swap GPU Passthrough, Looking Glass & Guided Setup Deck (Tauri v2 + Rust + React)
 	pkgver = 1.0.0
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/he60crlixi/vfio-deck
 	install = vfio-deck.install
 	arch = x86_64

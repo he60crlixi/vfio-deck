@@ -74,8 +74,7 @@ sudo pacman -S --needed webkit2gtk-4.1 libayatana-appindicator librsvg base-deve
 git clone https://github.com/he60crlixi/vfio-deck.git
 cd vfio-deck
 npm ci
-npm run build
-cargo build --release --manifest-path src-tauri/Cargo.toml
+npm run tauri build -- --no-bundle
 sudo install -Dm755 src-tauri/target/release/vfio-deck /usr/bin/vfio-deck
 sudo install -Dm644 packaging/vfio-deck.desktop /usr/share/applications/vfio-deck.desktop
 ```
