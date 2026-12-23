@@ -32,13 +32,18 @@ export default function Settings({
 }: Props) {
   const [draft, setDraft] = useState<VfioDeckConfig>(config);
   const [liveVm, setLiveVm] = useState<VmLiveSummary | null>(null);
+  const [knownVms, setKnownVms] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
 
   const refreshLiveVm = useCallback(async () => {
     try {
-      const info = await invoke<VmLiveSummary>("inspect_live_vm_cmd");
+      const [info, vms] = await Promise.all([
+        invoke<VmLiveSummary>("inspect_live_vm_cmd"),
+        invoke<string[]>("list_libvirt_vms_cmd").catch(() => [] as string[]),
+      ]);
       setLiveVm(info);
+      setKnownVms(vms);
     } catch {
       setLiveVm(null);
     }
@@ -193,6 +198,20 @@ export default function Settings({
                 value={draft.vmName}
                 onChange={(e) => update("vmName", e.target.value)}
               />
+              {knownVms.length > 0 && (
+                <div className="btn-row" style={{ marginTop: 2 }}>
+                  {knownVms.map((vm) => (
+                    <button
+                      key={vm}
+                      type="button"
+                      className={`mini-btn ${draft.vmName === vm ? "ok" : ""}`}
+                      onClick={() => update("vmName", vm)}
+                    >
+                      已有: {vm}
+                    </button>
+                  ))}
+                </div>
+              )}
             </label>
             <label className="field">
               <span>目标发行版适配策略</span>

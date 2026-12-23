@@ -251,7 +251,13 @@ vm_state() {
         echo "shut off (libvirtd stopped)"
         return 0
     fi
-    virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -n 1 | tr -d '\r' || echo "undefined"
+    local out
+    out=$(virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -n 1 | tr -d '\r' || true)
+    if [[ -n "$out" ]]; then
+        echo "$out"
+    else
+        echo "undefined"
+    fi
 }
 
 is_vm_running() {
@@ -540,11 +546,12 @@ isolate_host_cpus() {
 }
 
 restore_host_cpus() {
-    local max_cpu=$(( $(nproc) - 1 ))
-    log "恢复宿主机全部 CPU (0-${max_cpu}) 及默认频率策略..."
-    systemctl set-property --runtime -- system.slice "AllowedCPUs=0-${max_cpu}" 2>/dev/null || true
-    systemctl set-property --runtime -- user.slice "AllowedCPUs=0-${max_cpu}" 2>/dev/null || true
-    systemctl set-property --runtime -- init.scope "AllowedCPUs=0-${max_cpu}" 2>/dev/null || true
+    local all_cpus
+    all_cpus=$(cat /sys/devices/system/cpu/present 2>/dev/null || echo "0-$(( $(nproc --all) - 1 ))")
+    log "恢复宿主机全部 CPU (${all_cpus}) 及默认频率策略..."
+    systemctl set-property --runtime -- system.slice "AllowedCPUs=${all_cpus}" 2>/dev/null || true
+    systemctl set-property --runtime -- user.slice "AllowedCPUs=${all_cpus}" 2>/dev/null || true
+    systemctl set-property --runtime -- init.scope "AllowedCPUs=${all_cpus}" 2>/dev/null || true
     local c
     for c in $(expand_cpu_range "$VM_CPU_RANGE"); do
         [[ -w "/sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor" ]] && echo powersave > "/sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor" 2>/dev/null || true
@@ -654,8 +661,15 @@ cmd_start() {
         [[ "$arg" == "--kill-holders" ]] && kill_holders=1
     done
     start_vm_network_and_dae
-    local st; st=$(vm_state)
-    [[ "$st" == "undefined" ]] && { err "虚拟机 $VM_NAME 尚未定义"; return 1; }
+    local st
+    st=$(vm_state)
+    if [[ "$st" == "undefined" || -z "$st" ]]; then
+        local existing
+        existing=$(virsh -c qemu:///system list --all --name 2>/dev/null | grep -v '^$' | tr '\n' ' ' || true)
+        err "虚拟机 $VM_NAME 尚未定义！当前 Libvirt 已有虚拟机: ${existing:-无}（请在「参数调优」修改正确的虚拟机名称并点击「保存并同步到系统与 VM」）"
+        stop_vm_network_and_dae || true
+        return 1
+    fi
     if virsh -c qemu:///system dumpxml "$VM_NAME" 2>/dev/null | grep -q "hostdev.*type='pci'"; then
         if [[ "$kill_holders" -eq 1 ]]; then cmd_bind_vfio --kill-holders; else cmd_bind_vfio; fi
     fi
@@ -670,7 +684,12 @@ cmd_start() {
     isolate_host_cpus
     if ! is_vm_running; then
         log "启动虚拟机 $VM_NAME..."
-        virsh -c qemu:///system start "$VM_NAME"
+        if ! virsh -c qemu:///system start "$VM_NAME"; then
+            err "启动虚拟机 $VM_NAME 失败，正在自动回滚宿主机 CPU 与大页..."
+            free_hugepages || true
+            restore_host_cpus || true
+            return 1
+        fi
         ok "虚拟机 $VM_NAME 已启动"
     fi
     if [[ "$no_lg" -eq 0 ]] && [[ -e /dev/kvmfr0 ]]; then

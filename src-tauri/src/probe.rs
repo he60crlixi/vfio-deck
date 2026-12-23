@@ -756,6 +756,38 @@ fn recommended_kvmfr_mb(width: u32, height: u32) -> u32 {
     }
 }
 
+pub fn list_defined_libvirt_vms() -> Vec<String> {
+    let mut vms = Vec::new();
+    if let Ok(out) = Command::new("virsh")
+        .args(["-c", "qemu:///system", "list", "--all", "--name"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let name = line.trim();
+                if !name.is_empty() && !vms.contains(&name.to_string()) {
+                    vms.push(name.to_string());
+                }
+            }
+        }
+    }
+    if vms.is_empty() {
+        if let Ok(entries) = fs::read_dir("/etc/libvirt/qemu") {
+            for e in entries.flatten() {
+                if let Some(fname) = e.file_name().to_str() {
+                    if let Some(stem) = fname.strip_suffix(".xml") {
+                        if !vms.contains(&stem.to_string()) {
+                            vms.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vms.sort();
+    vms
+}
+
 /// Full hardware scan + smart recommended configuration generator.
 pub fn run_hardware_probe(distro_override: Option<&str>) -> HardwareProfile {
     let distro = detect_distro(distro_override);
@@ -851,6 +883,24 @@ pub fn run_hardware_probe(distro_override: Option<&str>) -> HardwareProfile {
     // --- Build Smart Recommendations ---
     let mut rec = VfioDeckConfig::default();
     let mut notes = Vec::new();
+
+    // Preserve user's existing VM name or detect an existing defined Libvirt VM so "Apply Recommended" never breaks an existing setup
+    let existing_cfg = crate::config::load_config();
+    let detected_vms = list_defined_libvirt_vms();
+    if detected_vms.contains(&existing_cfg.vm_name) {
+        rec.vm_name = existing_cfg.vm_name.clone();
+    } else if let Some(preferred) = detected_vms
+        .iter()
+        .find(|n| n.contains("win"))
+        .or_else(|| detected_vms.first())
+    {
+        rec.vm_name = preferred.clone();
+    } else if !existing_cfg.vm_name.trim().is_empty() {
+        rec.vm_name = existing_cfg.vm_name.clone();
+    }
+    if !existing_cfg.vm_disk_path.trim().is_empty() && Path::new(&existing_cfg.vm_disk_path).exists() {
+        rec.vm_disk_path = existing_cfg.vm_disk_path.clone();
+    }
 
     rec.host_user = detect_current_user();
     rec.ovmf_code_path = distro.ovmf_code_path.clone();

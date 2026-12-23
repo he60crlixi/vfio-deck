@@ -907,6 +907,11 @@ async fn compile_and_install_ssdt(
 // =========================================================================
 
 #[tauri::command]
+fn list_libvirt_vms_cmd() -> Vec<String> {
+    probe::list_defined_libvirt_vms()
+}
+
+#[tauri::command]
 fn inspect_live_vm_cmd(state: State<'_, AppState>) -> vm_builder::VmLiveSummary {
     let cfg = current_cfg(&state);
     let (summary, _) = vm_builder::inspect_existing_vm(&cfg.vm_name);
@@ -1445,6 +1450,7 @@ pub fn run() {
             preview_acpi_asl,
             compile_and_install_ssdt,
             // VM Builder
+            list_libvirt_vms_cmd,
             inspect_live_vm_cmd,
             sync_all_config_cmd,
             preview_vm_xml,
