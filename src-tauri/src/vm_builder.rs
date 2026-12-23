@@ -1,7 +1,19 @@
 use crate::config::VfioDeckConfig;
 use crate::probe::expand_cpu_list;
+use serde::Serialize;
 use std::process::Command;
 use uuid::Uuid;
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VmLiveSummary {
+    pub vm_name: String,
+    pub vm_defined: bool,
+    pub memory_gib: Option<u32>,
+    pub vcpus: Option<u32>,
+    pub has_hugepages: bool,
+    pub max_phys_addr_bits: Option<u32>,
+}
 
 fn parse_pci_addr(pci: &str) -> Option<(String, String, String, String)> {
     // e.g. "0000:02:00.0"
@@ -489,6 +501,232 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn replace_tag_block(xml: &str, open_prefix: &str, close_tag: &str, replacement: &str) -> Option<String> {
+    let start = xml.find(open_prefix)?;
+    let end_rel = xml[start..].find(close_tag)?;
+    let end = start + end_rel + close_tag.len();
+    Some(format!("{}{}{}", &xml[..start], replacement, &xml[end..]))
+}
+
+fn extract_tag_inner<'a>(xml: &'a str, open_prefix: &str, close_tag: &str) -> Option<(&'a str, &'a str)> {
+    let start = xml.find(open_prefix)?;
+    let open_end_rel = xml[start..].find('>')?;
+    let open_tag = &xml[start..start + open_end_rel + 1];
+    let after_open = start + open_end_rel + 1;
+    let close_rel = xml[after_open..].find(close_tag)?;
+    let inner = xml[after_open..after_open + close_rel].trim();
+    Some((open_tag, inner))
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    for quote in ['\'', '"'] {
+        let needle = format!("{}={}", attr, quote);
+        if let Some(pos) = tag.find(&needle) {
+            let rest = &tag[pos + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(&rest[..end]);
+            }
+        }
+    }
+    None
+}
+
+/// Inspect an existing Libvirt domain's inactive XML for live RAM / vCPU / hugepages / maxphysaddr.
+pub fn inspect_existing_vm(vm_name: &str) -> (VmLiveSummary, Option<String>) {
+    let xml = Command::new("virsh")
+        .args(["-c", "qemu:///system", "dumpxml", "--inactive", vm_name])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+    let Some(xml_str) = xml else {
+        return (
+            VmLiveSummary {
+                vm_name: vm_name.to_string(),
+                vm_defined: false,
+                memory_gib: None,
+                vcpus: None,
+                has_hugepages: false,
+                max_phys_addr_bits: None,
+            },
+            None,
+        );
+    };
+
+    let memory_gib = extract_tag_inner(&xml_str, "<memory", "</memory>").and_then(|(open, val)| {
+        let num = val.parse::<u64>().ok()?;
+        let unit = extract_xml_attr(open, "unit").unwrap_or("KiB");
+        let gib = match unit {
+            "GiB" | "G" => num,
+            "MiB" | "M" => (num + 512) / 1024,
+            "KiB" | "K" => (num + 524_288) / 1_048_576,
+            "b" | "bytes" => (num + 536_870_912) / 1_073_741_824,
+            _ => (num + 524_288) / 1_048_576,
+        };
+        Some(gib as u32)
+    });
+
+    let vcpus = extract_tag_inner(&xml_str, "<vcpu", "</vcpu>")
+        .and_then(|(_, val)| val.parse::<u32>().ok());
+
+    let has_hugepages = xml_str.contains("<hugepages");
+
+    let max_phys_addr_bits = xml_str.find("<maxphysaddr").and_then(|pos| {
+        let end = xml_str[pos..].find('>')?;
+        let tag = &xml_str[pos..pos + end + 1];
+        extract_xml_attr(tag, "limit")?.parse::<u32>().ok()
+    });
+
+    (
+        VmLiveSummary {
+            vm_name: vm_name.to_string(),
+            vm_defined: true,
+            memory_gib,
+            vcpus,
+            has_hugepages,
+            max_phys_addr_bits,
+        },
+        Some(xml_str),
+    )
+}
+
+/// Surgically patch an existing Libvirt XML with user-tuned memory, hugepages, vCPU/pinning,
+/// maxphysaddr, and KVMFR size while preserving UUID, OVMF/SecureBoot, disks, PCI/USB hostdevs, etc.
+pub fn patch_existing_vm_xml(existing_xml: &str, cfg: &VfioDeckConfig) -> Result<String, String> {
+    let mut xml = existing_xml.to_string();
+    let mem_kib = (cfg.vm_memory_gib as u64) * 1024 * 1024;
+
+    // 1. Update <memory> and <currentMemory>
+    let new_mem = format!("<memory unit='KiB'>{}</memory>", mem_kib);
+    xml = replace_tag_block(&xml, "<memory ", "</memory>", &new_mem)
+        .or_else(|| replace_tag_block(&xml, "<memory>", "</memory>", &new_mem))
+        .ok_or_else(|| "无法在现有虚拟机 XML 中定位 <memory> 标签".to_string())?;
+
+    let new_cur_mem = format!("<currentMemory unit='KiB'>{}</currentMemory>", mem_kib);
+    if let Some(updated) = replace_tag_block(&xml, "<currentMemory ", "</currentMemory>", &new_cur_mem)
+        .or_else(|| replace_tag_block(&xml, "<currentMemory>", "</currentMemory>", &new_cur_mem))
+    {
+        xml = updated;
+    }
+
+    // 2. Sync <hugepages/> inside <memoryBacking> without losing <source type='memfd'/> or <access mode='shared'/>
+    if let Some(mb_start) = xml.find("<memoryBacking>") {
+        if let Some(mb_end_rel) = xml[mb_start..].find("</memoryBacking>") {
+            let mb_end = mb_start + mb_end_rel + "</memoryBacking>".len();
+            let mb_block = &xml[mb_start..mb_end];
+            let has_hp = mb_block.contains("<hugepages");
+            if cfg.enable_hugepages && !has_hp {
+                let updated_mb = mb_block.replacen(
+                    "<memoryBacking>",
+                    "<memoryBacking>\n    <hugepages/>",
+                    1,
+                );
+                xml = format!("{}{}{}", &xml[..mb_start], updated_mb, &xml[mb_end..]);
+            } else if !cfg.enable_hugepages && has_hp {
+                let filtered: Vec<&str> = mb_block
+                    .lines()
+                    .filter(|l| !l.trim().starts_with("<hugepages"))
+                    .collect();
+                let updated_mb = filtered.join("\n");
+                xml = format!("{}{}{}", &xml[..mb_start], updated_mb, &xml[mb_end..]);
+            }
+        }
+    } else if cfg.enable_hugepages {
+        if let Some(pos) = xml.find("</currentMemory>") {
+            let ins = pos + "</currentMemory>".len();
+            xml.insert_str(ins, "\n  <memoryBacking>\n    <hugepages/>\n  </memoryBacking>");
+        }
+    }
+
+    // 3. Update <vcpu>, <topology cores='...'>, and <cputune>
+    let vcpu_count = cfg.vm_vcpus.max(1);
+    let new_vcpu = format!("<vcpu placement='static'>{}</vcpu>", vcpu_count);
+    if let Some(updated) = replace_tag_block(&xml, "<vcpu", "</vcpu>", &new_vcpu) {
+        xml = updated;
+    }
+
+    if let Some(topo_start) = xml.find("<topology ") {
+        if let Some(topo_end_rel) = xml[topo_start..].find("/>") {
+            let topo_end = topo_start + topo_end_rel + 2;
+            let topo_tag = &xml[topo_start..topo_end];
+            if let Some(old_cores) = extract_xml_attr(topo_tag, "cores") {
+                let updated_topo = topo_tag
+                    .replacen(&format!("cores='{}'", old_cores), &format!("cores='{}'", vcpu_count), 1)
+                    .replacen(&format!("cores=\"{}\"", old_cores), &format!("cores=\"{}\"", vcpu_count), 1);
+                xml = format!("{}{}{}", &xml[..topo_start], updated_topo, &xml[topo_end..]);
+            }
+        }
+    }
+
+    let pinned_cpus = expand_cpu_list(&cfg.vm_cpu_range);
+    if !pinned_cpus.is_empty() {
+        let mut cputune = String::from("<cputune>\n");
+        for i in 0..vcpu_count {
+            let host_cpu = pinned_cpus[(i as usize) % pinned_cpus.len()];
+            cputune.push_str(&format!("    <vcpupin vcpu='{}' cpuset='{}'/>\n", i, host_cpu));
+        }
+        if !cfg.emulator_cpu_range.trim().is_empty() {
+            cputune.push_str(&format!(
+                "    <emulatorpin cpuset='{}'/>\n",
+                cfg.emulator_cpu_range.trim()
+            ));
+        }
+        if !cfg.iothread1_cpu_range.trim().is_empty() {
+            cputune.push_str(&format!(
+                "    <iothreadpin iothread='1' cpuset='{}'/>\n",
+                cfg.iothread1_cpu_range.trim()
+            ));
+        }
+        if !cfg.iothread2_cpu_range.trim().is_empty() {
+            cputune.push_str(&format!(
+                "    <iothreadpin iothread='2' cpuset='{}'/>\n",
+                cfg.iothread2_cpu_range.trim()
+            ));
+        }
+        cputune.push_str("  </cputune>");
+        if let Some(updated) = replace_tag_block(&xml, "<cputune>", "</cputune>", &cputune) {
+            xml = updated;
+        }
+    }
+
+    // 4. Update <maxphysaddr limit='...'/> if configured
+    if cfg.max_phys_addr_bits > 0 {
+        let new_mpa = format!(
+            "<maxphysaddr mode='passthrough' limit='{}'/>",
+            cfg.max_phys_addr_bits
+        );
+        if let Some(pos) = xml.find("<maxphysaddr") {
+            if let Some(end_rel) = xml[pos..].find("/>") {
+                xml = format!("{}{}{}", &xml[..pos], new_mpa, &xml[pos + end_rel + 2..]);
+            }
+        }
+    }
+
+    // 5. Update KVMFR memory-backend-file size if present
+    let kvmfr_bytes = (cfg.kvmfr_size_mb as u64) * 1024 * 1024;
+    if let Some(kvmfr_pos) = xml.find("/dev/kvmfr0") {
+        let tail = &xml[kvmfr_pos..];
+        if let Some(sz_rel) = tail.find("&quot;size&quot;:") {
+            let num_start = kvmfr_pos + sz_rel + "&quot;size&quot;:".len();
+            let num_len = xml[num_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            if num_len > 0 {
+                xml = format!(
+                    "{}{}{}",
+                    &xml[..num_start],
+                    kvmfr_bytes,
+                    &xml[num_start + num_len..]
+                );
+            }
+        }
+    }
+
+    Ok(xml)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +751,58 @@ mod tests {
         assert!(xml.contains("model type='qxl'"));
         assert!(xml.contains("/tmp/win11.iso"));
         assert!(!xml.contains("ivshmem-plain"));
+    }
+
+    #[test]
+    fn test_patch_existing_xml_preserves_custom_fields_and_updates_ram() {
+        let existing = r#"<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
+  <name>win11-xlite</name>
+  <uuid>acef78b3-23b8-4f92-b31c-0d90499eeb8d</uuid>
+  <memory unit='KiB'>16777216</memory>
+  <currentMemory unit='KiB'>16777216</currentMemory>
+  <memoryBacking>
+    <source type='memfd'/>
+    <access mode='shared'/>
+  </memoryBacking>
+  <vcpu placement='static'>8</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='0'/>
+  </cputune>
+  <os firmware='efi'>
+    <loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd</loader>
+  </os>
+  <features>
+    <hyperv mode='custom'>
+      <vendor_id state='on' value='B4nX8qL2mT9v'/>
+    </hyperv>
+  </features>
+  <cpu mode='host-passthrough'>
+    <topology sockets='1' dies='1' clusters='1' cores='8' threads='1'/>
+    <maxphysaddr mode='passthrough' limit='39'/>
+  </cpu>
+  <qemu:commandline>
+    <qemu:arg value='{&quot;qom-type&quot;:&quot;memory-backend-file&quot;,&quot;id&quot;:&quot;looking-glass&quot;,&quot;mem-path&quot;:&quot;/dev/kvmfr0&quot;,&quot;size&quot;:134217728,&quot;share&quot;:true}'/>
+  </qemu:commandline>
+</domain>"#;
+
+        let mut cfg = VfioDeckConfig::default();
+        cfg.vm_memory_gib = 24;
+        cfg.enable_hugepages = false;
+        cfg.vm_vcpus = 8;
+        cfg.kvmfr_size_mb = 128;
+
+        let patched = patch_existing_vm_xml(existing, &cfg).unwrap();
+        assert!(patched.contains("<memory unit='KiB'>25165824</memory>"));
+        assert!(patched.contains("<currentMemory unit='KiB'>25165824</currentMemory>"));
+        assert!(patched.contains("acef78b3-23b8-4f92-b31c-0d90499eeb8d"));
+        assert!(patched.contains("OVMF_CODE.secboot.4m.fd"));
+        assert!(patched.contains("B4nX8qL2mT9v"));
+        assert!(patched.contains("<source type='memfd'/>"));
+        assert!(!patched.contains("<hugepages/>"));
+
+        cfg.enable_hugepages = true;
+        let patched_hp = patch_existing_vm_xml(existing, &cfg).unwrap();
+        assert!(patched_hp.contains("<hugepages/>"));
+        assert!(patched_hp.contains("<source type='memfd'/>"));
     }
 }

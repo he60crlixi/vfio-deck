@@ -907,6 +907,149 @@ async fn compile_and_install_ssdt(
 // =========================================================================
 
 #[tauri::command]
+fn inspect_live_vm_cmd(state: State<'_, AppState>) -> vm_builder::VmLiveSummary {
+    let cfg = current_cfg(&state);
+    let (summary, _) = vm_builder::inspect_existing_vm(&cfg.vm_name);
+    summary
+}
+
+/// Atomically save config, sync host scripts + Looking Glass client.ini, AND surgically patch
+/// the existing Libvirt VM XML (memory / hugepages / vCPU / cputune / maxphysaddr / KVMFR) in one pkexec call.
+#[tauri::command]
+async fn sync_all_config_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: VfioDeckConfig,
+) -> Result<ActionResult, String> {
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("当前已有任务正在执行，请稍候".to_string());
+    }
+    let busy_flag = state.busy.clone();
+    save_config(&cfg).map_err(|e| {
+        busy_flag.store(false, Ordering::SeqCst);
+        e
+    })?;
+    if let Ok(mut guard) = state.config.lock() {
+        *guard = cfg.clone();
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // 1. Update user-owned Looking Glass client.ini
+        let home = std::env::var("HOME").unwrap_or_else(|_| format!("/home/{}", cfg.host_user));
+        let lg_ini_path = format!("{}/.config/looking-glass/client.ini", home);
+        let lg_ini_content = provisioner::render_looking_glass_ini(&cfg);
+        if let Some(parent) = Path::new(&lg_ini_path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&lg_ini_path, lg_ini_content);
+
+        // 2. Prepare host script deployment (config.env + vfio-vm + sudoers + optional eBPF service)
+        let preview = preview_ebpf_and_scripts_stage(&cfg);
+        let (snap_id, mut script) = match prepare_apply_script(&preview, &cfg) {
+            Ok(v) => v,
+            Err(e) => {
+                busy_flag.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+
+        // 3. Check if Libvirt domain exists and patch its XML in-place (preserving UUID/disks/secboot/custom devices)
+        let (_summary, existing_xml) = vm_builder::inspect_existing_vm(&cfg.vm_name);
+        let mut tmp_xml_path: Option<std::path::PathBuf> = None;
+
+        if let Some(raw_xml) = existing_xml {
+            let vm_is_running = Command::new("virsh")
+                .args(["-c", "qemu:///system", "domstate", &cfg.vm_name])
+                .output()
+                .ok()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    matches!(s.as_str(), "running" | "运行" | "运行中")
+                })
+                .unwrap_or(false);
+
+            if vm_is_running {
+                emit_log(
+                    &app,
+                    "warn",
+                    &format!(
+                        "虚拟机 {} 当前正在运行，已更新 config.env，但内存/CPU 变更需在关闭虚拟机后再次点击同步才会写入 VM XML！",
+                        cfg.vm_name
+                    ),
+                );
+            } else {
+                match vm_builder::patch_existing_vm_xml(&raw_xml, &cfg) {
+                    Ok(patched_xml) => {
+                        let xml_etc = format!("/etc/libvirt/qemu/{}.xml", cfg.vm_name);
+                        let _ = create_snapshot(
+                            "sync_vm_xml",
+                            &format!(
+                                "同步调优参数至虚拟机 {} XML ({} GiB / {} vCPU / 大页={})",
+                                cfg.vm_name, cfg.vm_memory_gib, cfg.vm_vcpus, cfg.enable_hugepages
+                            ),
+                            &[&xml_etc],
+                        );
+                        let tmp = std::env::temp_dir()
+                            .join(format!("vfio-deck-sync-{}.xml", std::process::id()));
+                        if fs::write(&tmp, &patched_xml).is_ok() {
+                            let libvirtd_was_active = is_service_active("libvirtd.service");
+                            script.push_str(&format!(
+                                r#"
+echo '[vfio-deck] 正在无损同步内存({mem} GiB) / CPU({vcpu} 核) / 大页({hp}) 至 Libvirt 虚拟机 {vm}...'
+systemctl start libvirtd.service
+virsh -c qemu:///system define {xml}
+echo '[OK] 虚拟机 {vm} XML 已同步更新（保留原有磁盘、UUID 与安全启动配置）！'
+"#,
+                                mem = cfg.vm_memory_gib,
+                                vcpu = cfg.vm_vcpus,
+                                hp = if cfg.enable_hugepages { "开启" } else { "关闭" },
+                                vm = shell_quote(&cfg.vm_name),
+                                xml = shell_quote(&tmp.to_string_lossy()),
+                            ));
+                            if !libvirtd_was_active {
+                                script.push_str("systemctl stop libvirtd.service 2>/dev/null || true\n");
+                            }
+                            tmp_xml_path = Some(tmp);
+                        }
+                    }
+                    Err(e) => {
+                        emit_log(&app, "warn", &format!("跳过自动修补 VM XML: {}", e));
+                    }
+                }
+            }
+        } else {
+            emit_log(
+                &app,
+                "info",
+                &format!(
+                    "Libvirt 中尚未定义虚拟机 {}，仅同步系统脚本配置（可在向导第 5 步创建虚拟机）。",
+                    cfg.vm_name
+                ),
+            );
+        }
+
+        emit_log(
+            &app,
+            "info",
+            &format!("已创建回滚快照 {}，正在同步配置到系统脚本与虚拟机...", snap_id),
+        );
+        let res = run_privileged_script(&app, &script);
+        if let Some(p) = tmp_xml_path {
+            let _ = fs::remove_file(p);
+        }
+        busy_flag.store(false, Ordering::SeqCst);
+        let _ = app.emit("vfio-status-refresh", ());
+        res
+    })
+    .await
+    .map_err(|e| format!("同步配置任务异常: {}", e))?
+}
+
+#[tauri::command]
 fn preview_vm_xml(state: State<'_, AppState>) -> Result<VmXmlPreview, String> {
     let cfg = current_cfg(&state);
     let xml = vm_builder::generate_vm_xml(&cfg)?;
@@ -1302,6 +1445,8 @@ pub fn run() {
             preview_acpi_asl,
             compile_and_install_ssdt,
             // VM Builder
+            inspect_live_vm_cmd,
+            sync_all_config_cmd,
             preview_vm_xml,
             create_vm_disk_cmd,
             define_vm_xml_cmd,

@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  AlertTriangle,
+  CheckCircle2,
   Cpu,
   HardDrive,
   Loader2,
@@ -11,7 +13,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
-import type { HardwareProfile, VfioDeckConfig } from "../types";
+import type { ActionResult, HardwareProfile, VfioDeckConfig, VmLiveSummary } from "../types";
 
 interface Props {
   config: VfioDeckConfig;
@@ -29,8 +31,22 @@ export default function Settings({
   appendLog,
 }: Props) {
   const [draft, setDraft] = useState<VfioDeckConfig>(config);
+  const [liveVm, setLiveVm] = useState<VmLiveSummary | null>(null);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
+
+  const refreshLiveVm = useCallback(async () => {
+    try {
+      const info = await invoke<VmLiveSummary>("inspect_live_vm_cmd");
+      setLiveVm(info);
+    } catch {
+      setLiveVm(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshLiveVm();
+  }, [refreshLiveVm, config.vmName]);
 
   const update = <K extends keyof VfioDeckConfig>(key: K, val: VfioDeckConfig[K]) => {
     setDraft((prev) => ({ ...prev, [key]: val }));
@@ -40,6 +56,7 @@ export default function Settings({
     setSaving(true);
     try {
       await onSaveConfig(draft);
+      await refreshLiveVm();
     } catch (e) {
       appendLog("err", `保存配置失败: ${String(e)}`);
     } finally {
@@ -53,7 +70,7 @@ export default function Settings({
       const p = await onScanHardware();
       if (p) {
         setDraft(p.recommendedConfig);
-        appendLog("ok", "已根据最新硬件扫描结果填充智能推荐参数，你可以继续微调后点击保存！");
+        appendLog("ok", "已根据最新硬件扫描结果填充智能推荐参数，你可以继续微调后点击「保存并同步到系统与 VM」！ ");
       }
     } finally {
       setScanning(false);
@@ -63,14 +80,18 @@ export default function Settings({
   const handleApplyCurrentProfile = () => {
     if (!profile) return;
     setDraft(profile.recommendedConfig);
-    appendLog("info", "已将扫描推荐配置载入表单，请核对后点击「保存配置」");
+    appendLog("info", "已将扫描推荐配置载入表单，请核对后点击「保存并同步到系统与 VM」");
   };
 
-  const handleSyncEnv = async () => {
+  const handleSyncAll = async () => {
     setSaving(true);
     try {
+      const res = await invoke<ActionResult>("sync_all_config_cmd", { cfg: draft });
       await onSaveConfig(draft);
-      await invoke("apply_provision_stage", { stage: "scripts_ebpf" });
+      await refreshLiveVm();
+      if (res.ok) {
+        appendLog("ok", "已同步保存至系统脚本 (/etc/vfio-deck/config.env)、Looking Glass 与 Libvirt 虚拟机 XML！");
+      }
     } catch (e) {
       appendLog("err", String(e));
     } finally {
@@ -79,6 +100,13 @@ export default function Settings({
   };
 
   const safeDisks = profile?.disks.filter((d) => d.safeForPassthrough) ?? [];
+  const xmlOutOfSync =
+    liveVm?.vmDefined &&
+    (liveVm.memoryGib !== draft.vmMemoryGib ||
+      liveVm.vcpus !== draft.vmVcpus ||
+      liveVm.hasHugepages !== draft.enableHugepages);
+  const hostMemGib = profile?.totalMemoryGib ?? 32;
+  const highHugepageRisk = draft.enableHugepages && draft.vmMemoryGib > Math.max(8, hostMemGib - 6);
 
   return (
     <div className="page-stack">
@@ -103,20 +131,54 @@ export default function Settings({
                 <RotateCcw size={14} /> 重置为推荐值
               </button>
             )}
-            <button className="tool-btn primary-solid" onClick={handleSave} disabled={saving}>
+            <button className="tool-btn" onClick={handleSave} disabled={saving}>
               {saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-              保存配置
+              仅保存草稿
             </button>
             <button
-              className="tool-btn warn-solid"
-              onClick={handleSyncEnv}
+              className="tool-btn primary-solid"
+              onClick={handleSyncAll}
               disabled={saving}
-              title="保存并同步更新 /etc/vfio-deck/config.env 和 /usr/local/bin/vfio-vm"
+              title="保存配置、更新 /etc/vfio-deck/config.env + Looking Glass，并无损同步内存/CPU/大页到 Libvirt 虚拟机 XML"
             >
-              保存并同步到系统脚本
+              {saving ? <Loader2 size={14} className="spin" /> : <CheckCircle2 size={14} />}
+              保存并同步到系统与 VM
             </button>
           </div>
         </div>
+
+        {/* Live Libvirt XML Sync Status */}
+        {liveVm?.vmDefined && (
+          <div className={`alert-box ${xmlOutOfSync ? "warn" : "ok"}`}>
+            {xmlOutOfSync ? <AlertTriangle size={17} /> : <CheckCircle2 size={17} />}
+            <div className="alert-body">
+              <strong>
+                Libvirt 虚拟机 ({liveVm.vmName}) 当前实际配置：内存 {liveVm.memoryGib ?? "?"} GiB ·{" "}
+                {liveVm.vcpus ?? "?"} vCPU · 2MB 大页：{liveVm.hasHugepages ? "已开启" : "未开启 (memfd)"}
+              </strong>
+              <div>
+                {xmlOutOfSync
+                  ? `检测到下方表单（${draft.vmMemoryGib} GiB / ${draft.vmVcpus} vCPU / 大页:${
+                      draft.enableHugepages ? "开" : "关"
+                    }）尚未写入虚拟机 XML！请点击右上角「保存并同步到系统与 VM」（需在 VM 关机状态执行，不会覆盖你原有的磁盘与安全启动配置）。`
+                  : "当前参数与 Libvirt 虚拟机实际 XML 完全一致，下次启动 VM 即按此配置运行。"}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {highHugepageRisk && (
+          <div className="alert-box warn">
+            <AlertTriangle size={17} />
+            <div className="alert-body">
+              <strong>大页内存提醒（宿主机约 {hostMemGib} GiB）：</strong>
+              分配 {draft.vmMemoryGib} GiB 连续 2MB 静态大页后，宿主机 Linux 仅剩约{" "}
+              {Math.max(0, hostMemGib - draft.vmMemoryGib)} GiB 内存，容易因内存碎片导致启动分配失败。若要给
+              VM 分配 {draft.vmMemoryGib} GiB，建议取消勾选下方的「开启 2MB 动态大页内存」（改用{" "}
+              <code>memfd</code> 动态按需占用，实测更稳且不卡宿主机）。
+            </div>
+          </div>
+        )}
 
         {/* Section 1: Identity & GPU */}
         <div className="form-section">

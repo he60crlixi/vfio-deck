@@ -267,6 +267,15 @@ export interface VmXmlPreview {
   ssdtExists: boolean;
 }
 
+export interface VmLiveSummary {
+  vmName: string;
+  vmDefined: boolean;
+  memoryGib: number | null;
+  vcpus: number | null;
+  hasHugepages: boolean;
+  maxPhysAddrBits: number | null;
+}
+
 export interface GuestPackageItem {
   id: string;
   order: number;
