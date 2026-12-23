@@ -35,8 +35,9 @@ optdepends=(
   'dae: Optional eBPF transparent proxy with dynamic virbr0 routing (AUR)'
 )
 install="${pkgname}.install"
+options=('!debug' '!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('098c0c4d01be09a87a8c1615c892227f242dbb1eed5477c130dbdfd658a66617')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"

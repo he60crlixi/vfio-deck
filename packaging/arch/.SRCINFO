@@ -28,7 +28,9 @@ pkgbase = vfio-deck
 	optdepends = looking-glass: Low-latency KVMFR display client (AUR)
 	optdepends = looking-glass-module-dkms: KVMFR kernel module (AUR)
 	optdepends = dae: Optional eBPF transparent proxy with dynamic virbr0 routing (AUR)
+	options = !debug
+	options = !lto
 	source = vfio-deck-1.0.0.tar.gz::https://github.com/he60crlixi/vfio-deck/archive/refs/tags/v1.0.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 098c0c4d01be09a87a8c1615c892227f242dbb1eed5477c130dbdfd658a66617
 
 pkgname = vfio-deck
